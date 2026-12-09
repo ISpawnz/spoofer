@@ -9,3 +9,5 @@ build/
 *.user
 *.sys
 *.cer
+Ui/bin/
+Ui/obj/

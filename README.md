@@ -29,6 +29,7 @@ testes nem verificação. Nesta versão:
 | Retorno da completion | `STATUS_SUCCESS` fixo | devolve o status real do IRP |
 | Build | nenhum | `build.ps1` com dois caminhos (MSBuild/WDK e WDK via NuGet) + `.vcxproj` |
 | Testes | nenhum | 116 mil verificações em user mode |
+| Interface | nenhuma | `Ui\SpooferGui.exe`: estado do serviço, serial por caminho e controles de instalar/parar/remover |
 | Verificação | `Get-CimInstance` | `Tools\DeviceIdProbe.ps1` compara WMI, storage property, SMART e ATA pass-through |
 
 ## Como o Windows entrega o serial
@@ -127,6 +128,12 @@ Tests/
 Tools/
   DeviceIdProbe.ps1 compara os quatro caminhos de leitura
   install.ps1       instala/remove o serviço de kernel
+Ui/
+  SpooferGui.csproj interface WinForms (.NET 10)
+  DeviceProbe.cs    leitura dos três caminhos
+  DriverService.cs  instalação/start/stop via SCM
+  MainForm.cs
+  build-ui.ps1
 build.ps1
 ```
 
@@ -139,6 +146,7 @@ SDK 10.0.26100.
 .\build.ps1                        # Release
 .\build.ps1 -Configuration Debug   # logs via DbgPrint
 .\build.ps1 -Sign                  # assina com certificado autoassinado
+.\Ui\build-ui.ps1                  # publica build\ui\SpooferGui.exe
 ```
 
 Se o workload **Windows Driver Kit** estiver instalado no Visual Studio, o script usa MSBuild e
@@ -189,10 +197,35 @@ Para remover:
 .\Tools\install.ps1 -Action Uninstall
 ```
 
+## Interface gráfica
+
+```powershell
+.\Ui\build-ui.ps1        # gera build\ui\SpooferGui.exe
+```
+
+Um executável único, dependente do .NET 10 Desktop Runtime. O app pede elevação pelo manifesto
+(`requireAdministrator`) — necessário tanto para abrir `\\.\PhysicalDriveN` quanto para falar
+com o SCM — e procura o `spoofer.sys` em `build\x64\Release` e `build\x64\Debug` (ou no botão
+"Procurar...").
+
+A janela mostra:
+
+* o estado do serviço (não instalado / parado / em execução) e qual `spoofer.sys` está em uso;
+* uma linha por disco com o serial lido por **StorageProperty**, **SMART** e **ATA pass-through**;
+* a coluna **Situação**: `consistente` quando os caminhos concordam, `divergente` quando não,
+  `parcial` quando só um deles respondeu (NVMe, por exemplo, não responde ATA pass-through);
+* os botões **Atualizar**, **Novo serial (reiniciar driver)**, **Instalar/iniciar**, **Parar**
+  e **Remover**, com o resultado de cada ação no registro.
+
+Como a semente do serial inclui o horário de carga do driver, **parar e iniciar gera um serial
+diferente** — é o que o botão "Novo serial" faz. Clique com o botão direito em uma célula para
+copiar o valor.
+
 ## Compatibilidade
 
 * Windows 10 2004 (build 19041) ou superior, x64 — o driver usa `ExAllocatePool2`.
 * O binário precisa ser assinado para carregar com o Secure Boot ligado.
+* A interface exige o .NET 10 Desktop Runtime (o build.ps1 não precisa dele).
 * `DbgPrint` só aparece na build Debug (`-Configuration Debug`); veja com DebugView ou WinDbg.
 
 ## Limitações e notas
