@@ -25,6 +25,7 @@ internal sealed class MainForm : Form
     private readonly Button _remove = new();
 
     private string? _driverPath;
+    private TableLayoutPanel? _root;
 
     public MainForm()
     {
@@ -41,16 +42,55 @@ internal sealed class MainForm : Form
         Log("WMI (Win32_DiskDrive) lê pelo mesmo caminho do StorageProperty, então mostra o mesmo valor.");
     }
 
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+
+        var scale = DeviceDpi / 96f;
+        if (Math.Abs(scale - 1f) < 0.05f)
+            return;
+
+        var working = Screen.FromControl(this).WorkingArea;
+
+        MinimumSize = Fit(new Size(980, 620), scale, working);
+        Size = Fit(new Size(1120, 700), scale, working);
+        Padding = new Padding(
+            (int)Math.Round(18 * scale),
+            (int)Math.Round(14 * scale),
+            (int)Math.Round(18 * scale),
+            (int)Math.Round(14 * scale));
+
+        _grid.RowTemplate.Height = (int)Math.Round(28 * scale);
+        _grid.ColumnHeadersHeight = (int)Math.Round(32 * scale);
+
+        if (_root is not null)
+            _root.RowStyles[3].Height = (int)Math.Round(152 * scale);
+
+        CenterToScreen();
+    }
+
+    private static Size Fit(Size design, float scale, Rectangle working)
+    {
+        var width = Math.Min((int)Math.Round(design.Width * scale), working.Width - 24);
+        var height = Math.Min((int)Math.Round(design.Height * scale), working.Height - 24);
+        return new Size(Math.Max(560, width), Math.Max(360, height));
+    }
+
     private void BuildUi()
     {
         Text = "Storage Serial Spoofer";
         StartPosition = FormStartPosition.CenterScreen;
+
+        // Sizes are designed at 96 DPI and scaled once, in OnLoad, from the
+        // monitor DPI. WinForms' own auto-scaling is left off: it rescales the
+        // form from the DPI captured at construction, which produces a window
+        // that is too small for its own fonts on mixed-DPI machines.
+        AutoScaleMode = AutoScaleMode.None;
+        Font = new Font("Segoe UI", 9F);
+        BackColor = Canvas;
+        Padding = new Padding(18, 14, 18, 14);
         MinimumSize = new Size(980, 620);
         Size = new Size(1120, 700);
-        BackColor = Canvas;
-        Font = new Font("Segoe UI", 9F);
-        AutoScaleMode = AutoScaleMode.Dpi;
-        Padding = new Padding(18, 14, 18, 14);
 
         var root = new TableLayoutPanel
         {
@@ -59,6 +99,7 @@ internal sealed class MainForm : Form
             RowCount = 4,
             BackColor = Canvas
         };
+        _root = root;
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -116,8 +157,9 @@ internal sealed class MainForm : Form
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        _badge.AutoSize = false;
-        _badge.Size = new Size(122, 26);
+        _badge.AutoSize = true;
+        _badge.MinimumSize = new Size(122, 26);
+        _badge.Padding = new Padding(12, 4, 12, 4);
         _badge.TextAlign = ContentAlignment.MiddleCenter;
         _badge.Font = new Font("Segoe UI Semibold", 9F);
         _badge.ForeColor = Color.White;
@@ -146,7 +188,7 @@ internal sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
-            WrapContents = false,
+            WrapContents = true,
             Margin = new Padding(0, 0, 0, 10)
         };
 
