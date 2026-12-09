@@ -1,135 +1,134 @@
-
-#include <random>
-#include "fnv.hpp"
-#include <tuple>
+#ifdef _KERNEL_MODE
 #include <ntddk.h>
+#endif
 
-extern unsigned long long g_startup_time;
+#include "serial_gen.h"
+#include "fnv1a.hpp"
 
-static inline bool is_good_char(char c)
+namespace {
+
+//
+// xorshift64. Small, branch-free and dependency-free, which matters because
+// the driver cannot link a user-mode standard library. The state is seeded
+// with a non-zero value: xorshift degenerates to zero forever if it ever
+// reaches zero.
+//
+struct XorShift64 {
+    uint64_t state;
+
+    explicit XorShift64(uint64_t seed)
+        : state(seed != 0 ? seed : 0x9E3779B97F4A7C15ull)
+    {
+    }
+
+    uint64_t next()
+    {
+        uint64_t x = state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state = x;
+        return x;
+    }
+
+    //
+    // The bias of the modulo reduction is irrelevant here: the output only has
+    // to look random, it is not used for anything cryptographic.
+    //
+    uint32_t below(uint32_t bound)
+    {
+        return static_cast<uint32_t>((next() >> 32) % bound);
+    }
+};
+
+inline bool is_digit(char c) { return c >= '0' && c <= '9'; }
+inline bool is_upper(char c) { return c >= 'A' && c <= 'Z'; }
+inline bool is_lower(char c) { return c >= 'a' && c <= 'z'; }
+inline bool is_hex(char c)
 {
-	const auto u = uint8_t(c);
-	return (u >= uint8_t('0') && u <= uint8_t('9'))
-		|| (u >= uint8_t('A') && u <= uint8_t('Z'))
-		|| (u >= uint8_t('a') && u <= uint8_t('z'));
-}
-static inline bool is_hex(char c)
-{
-	const auto u = uint8_t(c);
-	return (u >= uint8_t('0') && u <= uint8_t('9'))
-		|| (u >= uint8_t('A') && u <= uint8_t('F'))
-		|| (u >= uint8_t('a') && u <= uint8_t('f'));
-}
-static inline uint8_t unhex_char(char c)
-{
-	const auto u = uint8_t(c);
-	if (u >= uint8_t('0') && u <= uint8_t('9'))
-		return u - uint8_t('0');
-	if (u >= uint8_t('A') && u <= uint8_t('F'))
-		return u - uint8_t('A') + 0xA;
-	if (u >= uint8_t('a') && u <= uint8_t('f'))
-		return u - uint8_t('a') + 0xa;
-	return 0xFF;
-}
-static inline uint8_t unhex_byte(char a, char b) { return (unhex_char(a) << 4) + unhex_char(b); }
-static inline char hex_char(uint8_t v)
-{
-	if (v < 0xA)
-		return char(uint8_t('0') + v);
-	return char(uint8_t('A') + v - 0xA);
-}
-static inline std::pair<char, char> hex_byte(uint8_t v) { return { hex_char(v >> 4), hex_char(v & 0xF) }; }
-
-static fnv::hash hash_subserial(const char* serial, size_t len)
-{
-	auto h = fnv::hash_init();
-	for (auto i = 0u; i < len; ++i)
-		if (is_good_char(serial[i]))
-			h = fnv::hash_byte(h, serial[i]);
-	return h;
-}
-
-void randomize_subserial(char* serial, size_t len)
-{
-	const auto seed = hash_subserial(serial, len) ^ g_startup_time;
-	auto engine = std::mt19937_64{ seed };
-	const auto distribution = std::uniform_int_distribution<unsigned>('A', 'Z');
-
-	KdPrint(("Randomizing subserial: seed: %016llX len: %d\n old: ", seed, len));
-	for (auto i = 0u; i < len; ++i)
-		KdPrint(("%02hhX ", uint8_t(serial[i])));
-	KdPrint(("\n new: "));
-
-	for (auto i = 0u; i < len; ++i)
-		if(is_good_char(serial[i]))
-			serial[i] = char(distribution(engine));
-
-	for (auto i = 0u; i < len; ++i)
-		KdPrint(("%02hhX ", uint8_t(serial[i])));
-	KdPrint(("\n"));
+    return is_digit(c) || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
 }
 
-void spoof_serial(char* serial, bool is_smart)
+//
+// A serial that is written entirely in hexadecimal is kept in hexadecimal:
+// letters are restricted to A-F so the result is still a valid hex string that
+// could plausibly have come from the same device family.
+//
+inline bool is_hex_string(const char* serial, size_t length)
 {
-	// must be 20 or less
-	size_t len;
-	char buf[21];
-	bool is_serial_hex;
-	if(is_smart)
-	{
-		is_serial_hex = false;
-		len = 20;
-		memcpy(buf, serial, 20);
-	}
-	else
-	{
-		is_serial_hex = true;
-		for (len = 0; serial[len]; ++len)
-			if (!is_hex(serial[len]))
-				is_serial_hex = false;
+    bool saw_alnum = false;
+    for (size_t i = 0; i < length; ++i) {
+        if (!is_hex(serial[i]))
+            return false;
+        saw_alnum = true;
+    }
+    return saw_alnum;
+}
 
-		if(is_serial_hex)
-		{
-			len /= 2;
-			len = std::min<size_t>(len, 20);
-			for (auto i = 0u; i < len; ++i)
-				buf[i] = unhex_byte(serial[i * 2], serial[i * 2 + 1]);
-		}
-		else
-		{
-			memcpy(buf, serial, len);
-		}
-	}
+//
+// Keeps the character class of the original byte: digits stay digits, upper
+// case letters stay upper case, lower case letters stay lower case and
+// everything else (spaces, dashes, dots, NULs) is preserved untouched. This
+// is what keeps a hex serial looking like a hex serial and the fixed-width
+// ATA field from gaining or losing padding.
+//
+inline char substitute(char original, XorShift64& rng, bool hex_only)
+{
+    if (is_digit(original))
+        return static_cast<char>('0' + rng.below(10));
 
-	buf[len] = 0;
-	char split[2][11];
-	memset(split, 0, sizeof(split));
+    if (is_upper(original))
+        return static_cast<char>('A' + rng.below(hex_only ? 6 : 26));
 
-	for (auto i = 0u; i < len; ++i)
-		split[i % 2][i / 2] = buf[i];
+    if (is_lower(original))
+        return static_cast<char>('a' + rng.below(hex_only ? 6 : 26));
 
-	randomize_subserial(split[0], (len + 1) / 2);
-	randomize_subserial(split[1], len / 2);
+    return original;
+}
 
-	for (auto i = 0u; i < len; ++i)
-		buf[i] = split[i % 2][i / 2];
-	buf[len] = 0;
+inline size_t bounded_length(const char* serial, size_t capacity, size_t fixed_len)
+{
+    if (serial == nullptr || capacity == 0)
+        return 0;
 
-	if(is_smart)
-	{
-		memcpy(serial, buf, 20);
-	}
-	else
-	{
-		if (is_serial_hex)
-		{
-			for (auto i = 0u; i < len; ++i)
-				std::tie(serial[i * 2], serial[i * 2 + 1]) = hex_byte(buf[i]);
-			serial[len * 2] = 0;
-		}
-		else
-		{
-			memcpy(serial, buf, len + 1);
-		}
-	}
+    if (fixed_len != 0)
+        return fixed_len < capacity ? fixed_len : capacity;
+
+    size_t length = 0;
+    while (length < capacity && serial[length] != '\0')
+        ++length;
+
+    return length;
+}
+
+} // namespace
+
+size_t spoof_serial(char* serial, size_t capacity, size_t fixed_len, uint64_t boot_seed)
+{
+    const size_t length = bounded_length(serial, capacity, fixed_len);
+    if (serial == nullptr || length == 0)
+        return length;
+
+    //
+    // Hashing the original serial gives every disk a distinct value; xoring
+    // the boot timestamp makes the value change on every boot while keeping
+    // it stable for every process that asks during the same session.
+    //
+    const uint64_t seed = fnv1a::hash(serial, length) ^ boot_seed;
+    XorShift64 rng(seed);
+    const bool hex_only = is_hex_string(serial, length);
+
+    size_t changed = 0;
+    for (size_t i = 0; i < length; ++i) {
+        const char replacement = substitute(serial[i], rng, hex_only);
+        if (replacement != serial[i]) {
+            serial[i] = replacement;
+            ++changed;
+        }
+    }
+
+    SPOOF_LOG("[spoofer] serial of %u byte(s) rewritten (%u byte(s) changed)\n",
+        static_cast<unsigned>(length), static_cast<unsigned>(changed));
+
+    return length;
 }
