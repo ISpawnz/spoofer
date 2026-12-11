@@ -1,0 +1,13 @@
+build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.log
+.vs/
+*.user
+*.sys
+*.cer
+Ui/bin/
+Ui/obj/
